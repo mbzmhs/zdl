@@ -6,6 +6,8 @@ package main
 import "fyne.io/fyne/v2"
 
 func nativeHWND(w fyne.Window) uintptr                   { return 0 }
+func winFindHWND(class string) uintptr                   { return 0 }
+func isIconic(hwnd uintptr) bool                         { return false }
 func winGetRect(hwnd uintptr) (int, int, int, int, bool) { return 0, 0, 0, 0, false }
 func winSetRect(hwnd uintptr, x, y, w, h int)            {}
 func winSetForeground(hwnd uintptr)                      {}

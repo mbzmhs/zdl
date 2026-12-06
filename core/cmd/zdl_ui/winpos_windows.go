@@ -121,15 +121,74 @@ func winFrameEstimate() (dx, dy int) {
 	return 2 * (fx + pad), 2*(fy+pad) + cap
 }
 
+// winFindHWND 按窗口类名取本进程顶层窗口句柄(Wails 构建用:无 Fyne 窗口对象,
+// NativeHWND 拿不到句柄)。类名由 runUI 经 windows.Options.WindowClassName 显式
+// 设成 wailsWindowClass,而非沿用 Wails 默认的 "wailsWindow"——后者全局通用,
+// 同时跑着别的 Wails 应用时 FindWindow 可能命中别人的窗口;专属类名保证唯一。
+// 找不到返回 0(窗口尚未创建/已销毁),调用方自行判空。
+func winFindHWND(class string) uintptr {
+	c, _ := syscall.UTF16PtrFromString(class)
+	h, _, _ := user32.NewProc("FindWindowW").Call(
+		uintptr(unsafe.Pointer(c)), 0,
+	)
+	return h
+}
+
 // winSetForeground 把窗口提到最前并激活。Fyne 的 RequestFocus 只给输入焦点
 // (viewport.Focus→SetFocus),不足以把后台/刚从托盘唤起的窗口拉到前台,故补:
 // ShowWindow(SW_RESTORE)兜底还原最小化 + BringWindowToTop + SetForegroundWindow。
+// Wails 构建同样需要:其 WindowShow 底层只是 SC_RESTORE + ShowWindow(SW_SHOW),
+// 不改 Z 序也不激活,托盘唤起后窗口会被别的窗口盖住(见 ui_wails.go showWindow)。
+//
+// 前台锁兜底:SetForegroundWindow 受系统前台锁约束——只有当前前台进程(或被
+// 它 AllowSetForegroundWindow 授权的进程)才能抢前台,否则仅闪任务栏。托盘
+// 双击时前台是 zdl_shell,真正置前的本进程并无前台权,且经引擎中继是异步
+// 跨进程,shell 无法代为授权。故直试被拒时走经典 AttachThreadInput:把本线程
+// 输入队列挂到当前前台线程,临时共享其前台权,置前后再解挂——不依赖外部授权。
 func winSetForeground(hwnd uintptr) {
 	if hwnd == 0 {
 		return
 	}
 	const swRestore = 9 // SW_RESTORE
-	user32.NewProc("ShowWindow").Call(hwnd, uintptr(swRestore))
-	user32.NewProc("BringWindowToTop").Call(hwnd)
-	user32.NewProc("SetForegroundWindow").Call(hwnd)
+	u := user32
+	u.NewProc("ShowWindow").Call(hwnd, uintptr(swRestore))
+	u.NewProc("BringWindowToTop").Call(hwnd)
+	setFg, _, _ := u.NewProc("SetForegroundWindow").Call(hwnd)
+	// 返回非零且窗口确已在前台才算成功:本进程已持前台权时直试即可命中,
+	// 不必走下方的借权兜底
+	if setFg != 0 && isForeground(hwnd) {
+		return
+	}
+	// 被前台锁拒:借当前前台线程的输入队列拿前台权
+	fg, _, _ := u.NewProc("GetForegroundWindow").Call()
+	tid, _, _ := u.NewProc("GetWindowThreadProcessId").Call(hwnd, 0)
+	fgTid, _, _ := u.NewProc("GetWindowThreadProcessId").Call(fg, 0)
+	if fg != 0 && tid != fgTid {
+		u.NewProc("AttachThreadInput").Call(tid, fgTid, 1)
+		u.NewProc("BringWindowToTop").Call(hwnd)
+		u.NewProc("SetForegroundWindow").Call(hwnd)
+		u.NewProc("AttachThreadInput").Call(tid, fgTid, 0)
+	}
+	// 末路:置顶一拍直接改写 Z 序(TOPMOST 再 NOTOPMOST),窗口已被拉到最前,
+	// 即便未获输入焦点也不再被盖住;这与 macOS 分支的置顶一拍同构
+	u.NewProc("SetWindowPos").Call(hwnd, uintptr(hwndTopMost), 0, 0, 0, 0,
+		uintptr(swpNoMove|swpNoSize|swpShowWindow|swpAsyncWindowPos))
+	u.NewProc("SetWindowPos").Call(hwnd, uintptr(hwndNoTopMost), 0, 0, 0, 0,
+		uintptr(swpNoMove|swpNoSize|swpAsyncWindowPos))
 }
+
+// isForeground 窗口当前是否就是前台窗口(判定直试是否已成功)
+func isForeground(hwnd uintptr) bool {
+	h, _, _ := user32.NewProc("GetForegroundWindow").Call()
+	return h == hwnd
+}
+
+// Win32 常量(避免为此引第三方包;与 winpos.go 其余 user32 调用同风格)
+const (
+	hwndTopMost    = ^uintptr(0) // HWND_TOPMOST = -1
+	hwndNoTopMost  = ^uintptr(1) // HWND_NOTOPMOST = -2
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
+	swpShowWindow  = 0x0040
+	swpAsyncWindowPos = 0x4000
+)
